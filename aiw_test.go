@@ -12,20 +12,38 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
 
-// The test binary doubles as a protocol fixture. Never evaluate commands here.
+const (
+	buildC = `set -e
+test -z "$AIW_API_KEY"
+printf '%s\n' '#include <stdio.h>' 'int main(void) { printf("%d\n", 6 * 7); }' > answer.c
+gcc -std=c11 -Wall -Werror answer.c -o answer
+./answer`
+	saveView = `grep -q create "$1" && echo '{"from":1,"notes":"summary"}' > "$2" && echo saved`
+	badView  = `echo '{"from":9}' > "$2" && exit 7`
+	checkLog = `grep -q complete "$1"`
+	pause    = `echo "$$" >> signal; exec sleep 10`
+	vimTool  = `echo vim-tool`
+)
+
+// Run only these fixed test scripts, never arbitrary input from the caller.
 func TestMain(m *testing.M) {
 	if len(os.Args) != 2 || os.Args[1] != "--aiw-bash-v1" {
 		os.Exit(m.Run())
 	}
 	var q map[string]string
 	cwd, _ := os.Getwd()
-	if cwd != "/" || len(os.Environ()) != 0 || json.NewDecoder(os.Stdin).Decode(&q) != nil ||
-		len(q) != 4 || !filepath.IsAbs(q["project"]) || !filepath.IsAbs(q["history"]) ||
+	bin, err := os.Executable()
+	root := filepath.Dir(bin)
+	if err != nil || cwd != "/" || len(os.Environ()) != 0 || json.NewDecoder(os.Stdin).Decode(&q) != nil ||
+		len(q) != 4 || q["project"] != filepath.Join(root, "work") ||
+		filepath.Dir(filepath.Dir(q["history"])) != filepath.Join(root, "state", "aiw") ||
 		q["context"] != filepath.Join(filepath.Dir(q["history"]), "context.json") {
 		os.Exit(1)
 	}
@@ -34,35 +52,15 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	fmt.Fprint(os.Stderr, "executor diagnostic")
-	fmt.Print("AIW/1\n")
-	switch q["command"] {
-	case "echo hello":
-		fmt.Println("hello")
-	case "echo vim-tool":
-		fmt.Println("vim-tool")
-	case "select":
-		if os.WriteFile(q["context"], []byte(`{"from":1,"notes":"summary"}`), 0600) != nil {
-			os.Exit(1)
+	for _, script := range []string{buildC, saveView, badView, checkLog, pause, vimTool} {
+		if q["command"] == script && os.Chdir(q["project"]) == nil {
+			fmt.Print("AIW/1\n")
+			syscall.Exec("/bin/bash", []string{"bash", "--noprofile", "--norc", "-c", "exec 2>&1\n" + script,
+				"fixture", q["history"], q["context"]}, []string{"PATH=/usr/bin:/bin", "TMPDIR=."})
+			break
 		}
-		fmt.Println("saved")
-	case "invalid":
-		if os.WriteFile(q["context"], []byte(`{"from":9}`), 0600) != nil {
-			os.Exit(1)
-		}
-		os.Exit(7)
-	case "pause":
-		if os.WriteFile(filepath.Join(q["project"], "signal"), nil, 0600) != nil {
-			os.Exit(1)
-		}
-		time.Sleep(10 * time.Second)
-	case "history":
-		if !bytes.Contains(history, []byte("complete")) {
-			os.Exit(1)
-		}
-	default:
-		os.Exit(1)
 	}
-	os.Exit(0)
+	os.Exit(1)
 }
 
 func fixture(t *testing.T, respond func(http.ResponseWriter, *http.Request, []message)) {
@@ -94,7 +92,8 @@ func fixture(t *testing.T, respond func(http.ResponseWriter, *http.Request, []me
 	if err != nil {
 		t.Fatal(err)
 	}
-	executor = filepath.Join(t.TempDir(), "executor")
+	root := t.TempDir()
+	executor = filepath.Join(root, "executor")
 	if err := os.WriteFile(executor, data, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -102,8 +101,11 @@ func fixture(t *testing.T, respond func(http.ResponseWriter, *http.Request, []me
 	t.Setenv("AIW_MODEL", "test")
 	t.Setenv("AIW_ENDPOINT", srv.URL)
 	t.Setenv("AIW_API_KEY", "private-fixture")
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	t.Chdir(t.TempDir())
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	if err := os.Mkdir(filepath.Join(root, "work"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Join(root, "work"))
 }
 
 func bashReply(w io.Writer, command string) {
@@ -124,19 +126,19 @@ func TestLoop(t *testing.T) {
 		last := msg[len(msg)-1]
 		switch last.Content {
 		case "create":
-			bashReply(w, "echo hello")
+			bashReply(w, buildC)
 		case "resume":
 			if len(msg) != 6 || msg[1].Content != "create" {
 				t.Error("history missing")
 			}
-			bashReply(w, "select")
+			bashReply(w, saveView)
 		case "exit 0\nsaved\n":
 			if len(msg) != 5 || msg[1].Content != "summary" || msg[2].Content != "resume" ||
 				!strings.Contains(msg[0].Content, "12 tokens") {
 				t.Errorf("wrong selection: %+v", msg)
 			}
-			bashReply(w, "invalid")
-		case "exit 7\n\n[invalid context edit; previous selection kept]", "exit 0\nhello\n":
+			bashReply(w, badView)
+		case "exit 7\n\n[invalid context edit; previous selection kept]", "exit 0\n42\n":
 			if last.Role != "tool" || last.ID != "a" {
 				t.Error("missing tool id")
 			}
@@ -151,6 +153,11 @@ func TestLoop(t *testing.T) {
 		err := execute(t.Context(), "trial", prompt, func(string) {}, func(s string) { output.WriteString(s) })
 		if err != nil || !strings.Contains(output.String(), "12 tokens, cost 0.002") || !strings.Contains(output.String(), "complete\n[usage unknown; elapsed ") {
 			t.Fatalf("%v: %s", err, &output)
+		}
+	}
+	for _, file := range []string{"answer.c", "answer"} {
+		if info, err := os.Stat(file); err != nil || info.Size() == 0 {
+			t.Fatalf("missing C build output %s: %v", file, err)
 		}
 	}
 	s, err := openSession("trial")
@@ -179,7 +186,7 @@ func TestLoop(t *testing.T) {
 	if err := s.save(); err != nil {
 		t.Fatal(err)
 	}
-	output, err := s.bash(t.Context(), "history")
+	output, err := s.bash(t.Context(), checkLog)
 	if err != nil || output != "exit 0\n" || s.View.Notes != notes {
 		t.Fatalf("bad history or context: %v %s", err, output)
 	}
@@ -194,7 +201,7 @@ func TestLoop(t *testing.T) {
 	}
 	for _, executor := range []string{"", "relative", valid + ".missing", local, alias, "/usr/bin/true"} {
 		t.Setenv("AIW_EXECUTOR", executor)
-		if _, err := s.bash(t.Context(), "echo hello"); err == nil {
+		if _, err := s.bash(t.Context(), vimTool); err == nil {
 			t.Fatalf("accepted invalid executor %q", executor)
 		}
 	}
@@ -202,7 +209,7 @@ func TestLoop(t *testing.T) {
 	if err := os.Chmod(valid, 0720); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.bash(t.Context(), "echo hello"); err == nil {
+	if _, err := s.bash(t.Context(), vimTool); err == nil {
 		t.Fatal("ran a group-writable executor")
 	}
 	raw, err := os.ReadFile(path)
@@ -240,7 +247,7 @@ func TestInterruptedBash(t *testing.T) {
 			fmt.Fprint(w, done)
 			return
 		}
-		bashReply(w, "pause")
+		bashReply(w, pause)
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -250,7 +257,7 @@ func TestInterruptedBash(t *testing.T) {
 	}
 	go func() { result <- run(ctx, "start") }()
 	for {
-		if _, err := os.Stat("signal"); err == nil {
+		if info, err := os.Stat("signal"); err == nil && info.Size() > 0 {
 			break
 		}
 		select {
@@ -263,8 +270,19 @@ func TestInterruptedBash(t *testing.T) {
 	if err := <-result; !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
+	before, err := os.ReadFile("signal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(before)))
+	if err != nil || pid <= 1 || syscall.Kill(pid, 0) != syscall.ESRCH {
+		t.Fatalf("Bash job did not stop: %q", before)
+	}
 	if err := run(t.Context(), "again"); err != nil {
 		t.Fatal(err)
+	}
+	if after, err := os.ReadFile("signal"); err != nil || !bytes.Equal(before, after) {
+		t.Fatal("replayed interrupted command")
 	}
 }
 
@@ -320,7 +338,7 @@ func TestVim(t *testing.T) {
 		last := msg[len(msg)-1]
 		switch last.Content {
 		case "first\nsecond":
-			bashReply(w, "echo vim-tool")
+			bashReply(w, vimTool)
 		case "exit 0\nvim-tool\n":
 			fmt.Fprint(w, done)
 		case "cancel":
