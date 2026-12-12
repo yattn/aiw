@@ -1,0 +1,51 @@
+vim9script
+
+execute 'source ' .. fnameescape($AIW_PLUGIN)
+
+def Wait(pattern: string)
+    var start = reltime()
+    while match(getline(1, '$'), pattern) < 0 && reltimefloat(reltime(start)) < 4
+        sleep 10m
+    endwhile
+    if match(getline(1, '$'), pattern) < 0
+        echomsg string(getline(1, '$'))
+        cquit
+    endif
+enddef
+
+Aiw sample
+setline('$', ['first', 'second'])
+AiwSend
+assert_false(&modifiable)
+Wait('^\[done\]$')
+assert_true(&modifiable)
+assert_true(index(getline(1, '$'), 'vim-tool') >= 0)
+assert_true(index(getline(1, '$'), 'complete') >= 0)
+assert_true(match(getline(1, '$'), '12 tokens') >= 0)
+
+setline('$', 'cancel')
+AiwSend
+Wait('^partial$')
+AiwCancel
+Wait('^\[cancelled\]$')
+bwipeout!
+
+setline(1, ['ignore', 'selected'])
+try
+    :2AiwSend
+    assert_report('accepted unsaved files')
+catch /Save modified files/
+endtry
+assert_equal('selected', getline(2))
+setlocal nomodified
+Aiw sample
+wincmd p
+:2AiwSend
+Aiw
+Wait('^\[done\]$')
+assert_true(index(getline(1, '$'), 'selected') >= 0)
+if !empty(v:errors)
+    echomsg string(v:errors)
+    cquit
+endif
+qa!

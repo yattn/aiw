@@ -1,12 +1,44 @@
 # Specification
 
-KISS is the governing design principle. Prefer the simplest mechanism that meets correctness and safety requirements.
+KISS first: one Go executable, standard library, no daemon, custom UI or plugin framework.
+Build with `go build -o aiw .` and put `aiw` on PATH.
 
-- Runtime: Go, distributed as a single executable; usable without Vim.
-- Frontend: Vim/GVim with minimal Vimscript and native buffers, windows and commands.
-- Transport: native Vim JSON channels over standard input/output; asynchronous execution and cancellation.
-- Agent: a minimal model/tool loop. Bash is the default and initially the only model-facing tool.
-- Context: managed by the model; expose resource usage and execution results.
-- Authority: the user defines the execution boundary; the model decides how to work within it.
-- Environment: Linux, XDG Base Directory conventions, existing OS mechanisms.
-- Dependencies: prefer the Go standard library. No custom TUI, web UI, daemon or general-purpose plugin framework.
+## Execution boundary
+
+Run as an ordinary Linux user **in a disposable project directory**. Sending a prompt
+authorizes Bash to change the whole directory without confirmation. Keep secrets,
+sockets, external hard links and mounts out of it. Review changes before using them.
+Tool output and conversation history go to the configured model.
+
+Bash requires user namespaces, util-linux `unshare` and Bubblewrap (`bwrap`).
+Each command gets the project at `/work`, read-only `/usr`, temporary home, private
+processes and no network or inherited credentials. No unsandboxed fallback.
+
+## Use
+
+Set `AIW_MODEL`, `AIW_API_KEY` and optionally `AIW_ENDPOINT` (full streaming
+Chat Completions URL, default `https://api.openai.com/v1/chat/completions`;
+loopback HTTP also works without a key). For OpenCode Go use
+`https://opencode.ai/inference/go/openai/v1/chat/completions`.
+
+- Headless: `aiw [-session ID] 'prompt'` or pipe a prompt. Ctrl-C cancels.
+- Vim/GVim 9 with Vim9 script, jobs and channels: put this repository on
+  `runtimepath`. `:Aiw [ID]` opens the chat. Type a multiline prompt at the end
+  and run `:AiwSend`, or send selected lines with `:'<,'>AiwSend`.
+  `:AiwCancel` interrupts the job. Save files first and check changes before saving again.
+  Each prompt uses a short-lived job with native asynchronous JSON channels over stdio.
+- Reuse the displayed ID in the same directory to continue. Sessions checkpoint
+  under `$XDG_STATE_HOME/aiw` (default `~/.local/state/aiw`). Interrupted commands
+  may have changed files; they are not replayed.
+
+## Loop
+
+The model chooses how to work. Only complete Bash calls run; results feed the
+next request until a final answer or interruption. Each request reports elapsed
+time and available token/cost data. Limits: 32 requests per prompt, 5 minutes
+per request, 2 minutes and 64 KiB of combined output per command.
+
+The model can read `/aiw/history.json` and overwrite `/aiw/context.json` in place
+with `{"from":0,"notes":""}` to select a suffix of turns plus a summary.
+Invalid edits leave the previous selection intact. No automatic compression;
+start another session if the provider rejects a full context.
