@@ -107,14 +107,24 @@ func TestLoop(t *testing.T) {
 	if err != nil || bytes.Contains(raw, []byte("private-fixture")) {
 		t.Fatal("session read or key leak")
 	}
-	if err := os.WriteFile(path, raw[:len(raw)/2], 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := openSession("trial"); err == nil {
-		t.Fatal("accepted corrupt session")
+	for _, bad := range [][]byte{raw[:len(raw)/2], bytes.Replace(raw, []byte(`"from":1`), []byte(`"from":null`), 1)} {
+		if err := os.WriteFile(path, bad, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openSession("trial"); err == nil {
+			t.Fatal("accepted corrupt session")
+		}
 	}
 	if _, err := openSession("../escape"); err == nil {
 		t.Fatal("invalid session name")
+	}
+	link := filepath.Join(t.TempDir(), "home")
+	if err := os.Symlink(s.Work, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", link)
+	if _, err := openSession("other"); err == nil {
+		t.Fatal("accepted home as project")
 	}
 }
 

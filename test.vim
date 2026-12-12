@@ -44,6 +44,23 @@ wincmd p
 Aiw
 Wait('^\[done\]$')
 assert_true(index(getline(1, '$'), 'selected') >= 0)
+
+mkdir('other')
+lcd other
+try
+    :1AiwSend
+    assert_report('reused another project')
+catch /Directory changed/
+endtry
+Aiw fresh
+setline('$', 'cancel')
+AiwSend
+Wait('^partial$')
+bdelete!
+sleep 100m
+Aiw fresh
+assert_equal('', getline('$'))
+
 if !empty(v:errors)
     echomsg string(v:errors)
     cquit

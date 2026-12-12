@@ -8,7 +8,7 @@ var worker: job
 var busy = false
 
 def Write(text: string)
-    if !bufexists(chat)
+    if !bufloaded(chat)
         return
     endif
     var lines = split(text, "\n", true)
@@ -26,7 +26,7 @@ enddef
 def Finish(status: string)
     busy = false
     Write("\n[" .. status .. "]\n\n")
-    if bufexists(chat)
+    if bufloaded(chat)
         first = getbufinfo(chat)[0].linecount
     endif
 enddef
@@ -51,13 +51,16 @@ def Closed(ch: channel)
 enddef
 
 def Wipe(buf: number)
-    if buf == chat && busy
-        job_stop(worker)
+    if buf == chat
+        chat = -1
+        if busy
+            job_stop(worker)
+        endif
     endif
 enddef
 
 def Show(name: string)
-    if bufexists(chat) && (name == '' || name == session)
+    if bufloaded(chat) && getcwd() == project && (name == '' || name == session)
         if bufwinid(chat) < 0
             execute 'sbuffer' chat
         else
@@ -74,7 +77,7 @@ def Show(name: string)
     new
     chat = bufnr()
     setlocal buftype=nofile bufhidden=hide noswapfile nomodeline
-    autocmd BufWipeout <buffer> Wipe(str2nr(expand('<abuf>')))
+    autocmd BufUnload <buffer> Wipe(str2nr(expand('<abuf>')))
     setline(1, ['Aiw: ' .. project, ''])
     first = 2
     cursor(first, 1)
@@ -83,6 +86,10 @@ enddef
 def Send(count: number, start: number, last: number)
     if busy
         echoerr 'Aiw is running'
+        return
+    endif
+    if bufloaded(chat) && getcwd() != project
+        echoerr 'Directory changed; run :Aiw here first'
         return
     endif
     for buf in getbufinfo({bufmodified: 1})
@@ -94,7 +101,7 @@ def Send(count: number, start: number, last: number)
     var prompt: string
     if count > 0
         prompt = join(getline(start, last), "\n")
-        if !bufexists(chat)
+        if !bufloaded(chat)
             Show('')
         endif
         if trim(join(getbufline(chat, first, '$'), "\n")) != ''

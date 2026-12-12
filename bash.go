@@ -54,19 +54,17 @@ func commands(reply message) ([]string, error) {
 }
 
 func (s *session) bash(parent context.Context, command string) (string, error) {
-	scratch, err := os.MkdirTemp(s.dir.Name(), "run-")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(scratch)
-	history := filepath.Join(scratch, "history.json")
-	view := filepath.Join(scratch, "context.json")
+	// The session lock keeps these projections private to one command.
+	history := filepath.Join(s.dir.Name(), "history.json")
+	view := filepath.Join(s.dir.Name(), "context.json")
 	if err := writeJSON(history, s.Turns); err != nil {
 		return "", err
 	}
+	defer os.Remove(history)
 	if err := writeJSON(view, s.View); err != nil {
 		return "", err
 	}
+	defer os.Remove(view)
 
 	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
@@ -83,7 +81,7 @@ func (s *session) bash(parent context.Context, command string) (string, error) {
 	var out capture
 	cmd.Stdout = &out
 	cmd.Stderr = &out
-	err = cmd.Run()
+	err := cmd.Run()
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}

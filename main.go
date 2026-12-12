@@ -44,13 +44,13 @@ func receive(in *json.Decoder) (int, string, bool, error) {
 }
 
 // One Vim job per prompt. Keep reading so cancellation also works during I/O.
-func vim(ctx context.Context, name string) error {
+func vim(name string) error {
 	in := json.NewDecoder(os.Stdin)
 	id, prompt, stop, err := receive(in)
 	if err != nil || stop {
 		return errors.New("expected a prompt")
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	out := json.NewEncoder(os.Stdout)
 	var mu sync.Mutex
@@ -92,10 +92,8 @@ func run() error {
 	name := flag.String("session", "", "start or resume this session")
 	channel := flag.Bool("vim", false, "read from a Vim JSON channel")
 	flag.Parse()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	if *channel {
-		return vim(ctx, *name)
+		return vim(*name)
 	}
 	prompt := strings.Join(flag.Args(), " ")
 	if flag.NArg() == 0 {
@@ -108,6 +106,8 @@ func run() error {
 		}
 		prompt = string(raw)
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	return execute(ctx, *name, prompt,
 		func(id string) { fmt.Fprintln(os.Stderr, "session:", id) },
 		func(s string) { fmt.Print(safe(s)) })
