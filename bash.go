@@ -68,14 +68,23 @@ func (s *session) bash(parent context.Context, command string) (string, error) {
 
 	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
-	// unshare creates an isolated, disconnected network. Bubblewrap owns the
-	// mount and PID namespaces; killing its parent also ends the sandbox.
-	cmd := exec.CommandContext(ctx, "/usr/bin/unshare", "--user", "--map-current-user", "--net", "--",
-		"/usr/bin/bwrap", "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+	const bwrap = "/usr/bin/bwrap"
+	common := []string{
+		"--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
 		"--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
 		"--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+	}
+	// Some hosts block loopback setup. Probe without user data; never retry a command.
+	args := append([]string{bwrap, "--unshare-user", "--unshare-net"}, common...)
+	probe := exec.CommandContext(ctx, args[0], append(args[1:], "--", "/usr/bin/true")...)
+	probe.Env = []string{}
+	if probe.Run() != nil {
+		args = append([]string{"/usr/bin/unshare", "--user", "--map-current-user", "--net", "--", bwrap}, common...)
+	}
+	args = append(args,
 		"--bind", s.Work, "/work", "--ro-bind", history, "/aiw/history.json", "--bind", view, "/aiw/context.json",
 		"--chdir", "/work", "--", "/bin/bash", "--noprofile", "--norc", "-c", command)
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8"}
 	cmd.WaitDelay = 2 * time.Second
 	var out capture
@@ -86,7 +95,7 @@ func (s *session) bash(parent context.Context, command string) (string, error) {
 		return "", ctx.Err()
 	}
 	if err != nil && (cmd.ProcessState == nil || strings.HasPrefix(out.buf.String(), "bwrap:") || strings.HasPrefix(out.buf.String(), "unshare:")) {
-		return "", errors.New("sandbox unavailable (need unshare, bubblewrap and user namespaces)")
+		return "", errors.New("sandbox unavailable (need bubblewrap and user namespaces)")
 	}
 	if out.truncated {
 		out.buf.WriteString("\n[truncated]")

@@ -10,7 +10,8 @@ authorizes Bash to change the whole directory without confirmation. Keep secrets
 sockets, external hard links and mounts out of it. Review changes before using them.
 Tool output and conversation history go to the configured model.
 
-Bash requires user namespaces, util-linux `unshare` and Bubblewrap (`bwrap`).
+Bash requires user namespaces and Bubblewrap (`bwrap`). If loopback setup is
+blocked, util-linux `unshare` can create the isolated network before Bubblewrap.
 Each command gets the project at `/work`, read-only `/usr`, temporary home, private
 processes and no network or inherited credentials. No unsandboxed fallback.
 

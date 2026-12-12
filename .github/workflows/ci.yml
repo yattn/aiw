@@ -6,7 +6,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v7
         with:
@@ -18,9 +18,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y bubblewrap vim
       - name: Check sandbox
         run: |
-          sysctl -e kernel.apparmor_restrict_unprivileged_userns
-          unshare --user --map-current-user --net -- \
-            bwrap --unshare-pid --ro-bind /usr /usr --symlink usr/lib /lib \
+          bwrap --unshare-user --unshare-net --unshare-pid \
+            --ro-bind /usr /usr --symlink usr/lib /lib \
             --symlink usr/lib64 /lib64 -- /usr/bin/true
       - run: |
           go vet ./...
