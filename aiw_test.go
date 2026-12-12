@@ -17,6 +17,54 @@ import (
 	"time"
 )
 
+// The test binary doubles as a protocol fixture. Never evaluate commands here.
+func TestMain(m *testing.M) {
+	if len(os.Args) != 2 || os.Args[1] != "--aiw-bash-v1" {
+		os.Exit(m.Run())
+	}
+	var q map[string]string
+	cwd, _ := os.Getwd()
+	if cwd != "/" || len(os.Environ()) != 0 || json.NewDecoder(os.Stdin).Decode(&q) != nil ||
+		len(q) != 4 || !filepath.IsAbs(q["project"]) || !filepath.IsAbs(q["history"]) ||
+		q["context"] != filepath.Join(filepath.Dir(q["history"]), "context.json") {
+		os.Exit(1)
+	}
+	history, err := os.ReadFile(q["history"])
+	if err != nil || !bytes.Contains(history, []byte("interrupted;")) && !bytes.Contains(history, []byte("complete")) {
+		os.Exit(1)
+	}
+	fmt.Fprint(os.Stderr, "executor diagnostic")
+	fmt.Print("AIW/1\n")
+	switch q["command"] {
+	case "echo hello":
+		fmt.Println("hello")
+	case "echo vim-tool":
+		fmt.Println("vim-tool")
+	case "select":
+		if os.WriteFile(q["context"], []byte(`{"from":1,"notes":"summary"}`), 0600) != nil {
+			os.Exit(1)
+		}
+		fmt.Println("saved")
+	case "invalid":
+		if os.WriteFile(q["context"], []byte(`{"from":9}`), 0600) != nil {
+			os.Exit(1)
+		}
+		os.Exit(7)
+	case "pause":
+		if os.WriteFile(filepath.Join(q["project"], "signal"), nil, 0600) != nil {
+			os.Exit(1)
+		}
+		time.Sleep(10 * time.Second)
+	case "history":
+		if !bytes.Contains(history, []byte("complete")) {
+			os.Exit(1)
+		}
+	default:
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
 func fixture(t *testing.T, respond func(http.ResponseWriter, *http.Request, []message)) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(r.Body)
@@ -37,6 +85,20 @@ func fixture(t *testing.T, respond func(http.ResponseWriter, *http.Request, []me
 		respond(w, r, q.Messages)
 	}))
 	t.Cleanup(srv.Close)
+	executor, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A group-writable build (umask 002) isn't a trusted executor.
+	data, err := os.ReadFile(executor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	executor = filepath.Join(t.TempDir(), "executor")
+	if err := os.WriteFile(executor, data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AIW_EXECUTOR", executor)
 	t.Setenv("AIW_MODEL", "test")
 	t.Setenv("AIW_ENDPOINT", srv.URL)
 	t.Setenv("AIW_API_KEY", "private-fixture")
@@ -62,19 +124,19 @@ func TestLoop(t *testing.T) {
 		last := msg[len(msg)-1]
 		switch last.Content {
 		case "create":
-			bashReply(w, `test -z "$AIW_API_KEY" && test "$HOME" = /tmp && echo 'int main(void) { return 0; }' > hello.c && gcc hello.c -o hello && ./hello && echo built`)
+			bashReply(w, "echo hello")
 		case "resume":
 			if len(msg) != 6 || msg[1].Content != "create" {
 				t.Error("history missing")
 			}
-			bashReply(w, `grep -q create /aiw/history.json && echo '{"from":1,"notes":"summary"}' > /aiw/context.json && echo saved`)
+			bashReply(w, "select")
 		case "exit 0\nsaved\n":
 			if len(msg) != 5 || msg[1].Content != "summary" || msg[2].Content != "resume" ||
 				!strings.Contains(msg[0].Content, "12 tokens") {
 				t.Errorf("wrong selection: %+v", msg)
 			}
-			bashReply(w, `echo '{"from":9}' >/aiw/context.json; exit 7`)
-		case "exit 7\n\n[invalid context edit; previous selection kept]", "exit 0\nbuilt\n":
+			bashReply(w, "invalid")
+		case "exit 7\n\n[invalid context edit; previous selection kept]", "exit 0\nhello\n":
 			if last.Role != "tool" || last.ID != "a" {
 				t.Error("missing tool id")
 			}
@@ -117,9 +179,31 @@ func TestLoop(t *testing.T) {
 	if err := s.save(); err != nil {
 		t.Fatal(err)
 	}
-	output, err := s.bash(t.Context(), "test ! -w /aiw/history.json && grep -q complete /aiw/history.json")
+	output, err := s.bash(t.Context(), "history")
 	if err != nil || output != "exit 0\n" || s.View.Notes != notes {
 		t.Fatalf("bad history or context: %v %s", err, output)
+	}
+	valid := os.Getenv("AIW_EXECUTOR")
+	alias := filepath.Join(t.TempDir(), "linked")
+	if err := os.Symlink(valid, alias); err != nil {
+		t.Fatal(err)
+	}
+	local := filepath.Join(s.project, "local")
+	if err := os.Link(valid, local); err != nil {
+		t.Fatal(err)
+	}
+	for _, executor := range []string{"", "relative", valid + ".missing", local, alias, "/usr/bin/true"} {
+		t.Setenv("AIW_EXECUTOR", executor)
+		if _, err := s.bash(t.Context(), "echo hello"); err == nil {
+			t.Fatalf("accepted invalid executor %q", executor)
+		}
+	}
+	t.Setenv("AIW_EXECUTOR", valid)
+	if err := os.Chmod(valid, 0720); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.bash(t.Context(), "echo hello"); err == nil {
+		t.Fatal("ran a group-writable executor")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil || bytes.Contains(raw, []byte("private-fixture")) || bytes.Contains(raw, []byte(s.project)) {
@@ -156,7 +240,7 @@ func TestInterruptedBash(t *testing.T) {
 			fmt.Fprint(w, done)
 			return
 		}
-		bashReply(w, "echo running > signal; sleep 10")
+		bashReply(w, "pause")
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -218,7 +302,7 @@ func TestFailures(t *testing.T) {
 	}
 	var output capture
 	output.Write(make([]byte, 1<<20))
-	if !output.truncated || output.buf.Len() != 64<<10 {
+	if !output.truncated || output.buf.Len() != (64<<10)+len(resultPrefix) {
 		t.Fatal("unbounded command output")
 	}
 }

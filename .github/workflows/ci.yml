@@ -15,12 +15,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - run: sudo apt-get update && sudo apt-get install -y bubblewrap vim
-      - name: Check sandbox
-        run: |
-          bwrap --unshare-user --unshare-net --unshare-pid \
-            --ro-bind /usr /usr --symlink usr/lib /lib \
-            --symlink usr/lib64 /lib64 -- /usr/bin/true
+      - run: sudo apt-get update && sudo apt-get install -y vim
       - run: |
           go vet ./...
           go test -race ./...

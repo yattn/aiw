@@ -11,9 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
+
+const resultPrefix = "AIW/1\n"
 
 // Keep draining pipes after reaching the model's output limit.
 type capture struct {
@@ -22,7 +25,7 @@ type capture struct {
 }
 
 func (b *capture) Write(p []byte) (int, error) {
-	n := min(len(p), 64<<10-b.buf.Len())
+	n := min(len(p), (64<<10)+len(resultPrefix)-b.buf.Len())
 	b.truncated = b.truncated || n < len(p)
 	b.buf.Write(p[:n])
 	return len(p), nil
@@ -54,6 +57,18 @@ func commands(reply message) ([]string, error) {
 }
 
 func (s *session) bash(parent context.Context, command string) (string, error) {
+	path := os.Getenv("AIW_EXECUTOR")
+	if !filepath.IsAbs(path) || within(s.project, path) {
+		return "", errors.New("set AIW_EXECUTOR to a trusted absolute path outside the project")
+	}
+	real, err := filepath.EvalSymlinks(path)
+	info, statErr := os.Lstat(path)
+	if err != nil || real != path || statErr != nil || !info.Mode().IsRegular() || info.Mode()&0022 != 0 {
+		return "", errors.New("AIW_EXECUTOR must be a canonical file not writable by group or others")
+	}
+	if !utf8.ValidString(s.project) || !utf8.ValidString(s.dir.Name()) {
+		return "", errors.New("executor paths must be UTF-8")
+	}
 	history := filepath.Join(s.dir.Name(), "session.json")
 	view := filepath.Join(s.dir.Name(), "context.json")
 	if err := writeJSON(view, s.View); err != nil {
@@ -63,39 +78,30 @@ func (s *session) bash(parent context.Context, command string) (string, error) {
 
 	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
-	const bwrap = "/usr/bin/bwrap"
-	common := []string{
-		"--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
-		"--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-		"--symlink", "usr/lib64", "/lib64", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-	}
-	// Some hosts block loopback setup. Probe without user data; never retry a command.
-	args := append([]string{bwrap, "--unshare-user", "--unshare-net"}, common...)
-	probe := exec.CommandContext(ctx, args[0], append(args[1:], "--", "/usr/bin/true")...)
-	probe.Env = []string{}
-	if probe.Run() != nil {
-		args = append([]string{"/usr/bin/unshare", "--user", "--map-current-user", "--net", "--", bwrap}, common...)
-	}
-	args = append(args,
-		"--bind", s.project, "/work", "--ro-bind", history, "/aiw/history.json", "--bind", view, "/aiw/context.json",
-		"--chdir", "/work", "--", "/bin/bash", "--noprofile", "--norc", "-c", command)
-	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8"}
+	request, _ := json.Marshal(map[string]string{
+		"project": s.project, "history": history, "context": view, "command": command,
+	})
+	cmd := exec.CommandContext(ctx, path, "--aiw-bash-v1")
+	cmd.Stdin = bytes.NewReader(request)
+	cmd.Dir = "/"
+	cmd.Env = []string{}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	cmd.WaitDelay = 2 * time.Second
 	var out capture
 	cmd.Stdout = &out
-	cmd.Stderr = &out
-	err := cmd.Run()
+	err = cmd.Run()
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	if err != nil && (cmd.ProcessState == nil || strings.HasPrefix(out.buf.String(), "bwrap:") || strings.HasPrefix(out.buf.String(), "unshare:")) {
-		return "", errors.New("sandbox unavailable (need bubblewrap and user namespaces)")
+	body, ok := strings.CutPrefix(out.buf.String(), resultPrefix)
+	var exit *exec.ExitError
+	if !ok || err != nil && (!errors.As(err, &exit) || !exit.Exited()) {
+		return "", errors.New("AIW_EXECUTOR failed or returned no Bash result")
 	}
 	if out.truncated {
-		out.buf.WriteString("\n[truncated]")
+		body += "\n[truncated]"
 	}
-	result := fmt.Sprintf("exit %d\n%s", cmd.ProcessState.ExitCode(), out.buf.String())
+	result := fmt.Sprintf("exit %d\n%s", cmd.ProcessState.ExitCode(), body)
 	f, err := os.Open(view)
 	if err != nil {
 		return "", err

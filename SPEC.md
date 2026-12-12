@@ -3,17 +3,28 @@
 KISS first: one Go executable, standard library, no daemon, custom UI or plugin framework.
 Build with `go build -o aiw .` and put `aiw` on PATH.
 
-## Execution boundary
+## Bash
 
 Run as an ordinary Linux user **in a disposable project directory**. Sending a prompt
 authorizes Bash to change the whole directory without confirmation. Keep secrets,
 sockets, external hard links and mounts out of it. Review changes before using them.
 Tool output and conversation history go to the configured model.
 
-Bash requires user namespaces and Bubblewrap (`bwrap`). If loopback setup is
-blocked, util-linux `unshare` can create the isolated network before Bubblewrap.
-Each command gets the project at `/work`, read-only `/usr`, temporary home, private
-processes and no network or inherited credentials. No unsandboxed fallback.
+For automatic Bash calls, set `AIW_EXECUTOR` to a trusted external executable
+(canonical absolute path outside the project, not group- or world-writable).
+Aiw does not provide or verify isolation. Provision the executor separately;
+without it, Bash calls fail instead of running on the host.
+
+Aiw starts it once per call with argument `--aiw-bash-v1`, cwd `/` and empty
+environment. Stdin is one JSON object with four strings: `command` and absolute
+paths `project`, `history`, `context`. The executor must:
+
+- Run Bash once in the authorized project as `/work`, with only that project
+  and `/aiw/context.json` writable persistent storage. Expose history read-only
+  as `/aiw/history.json`. Deny network, host credentials and host processes.
+  Kill all children when the executor exits or is killed.
+- Write `AIW/1\n` to stdout followed by combined Bash output and return Bash's
+  exit status. On launch failure omit the prefix. Executor stderr is discarded.
 
 ## Use
 
