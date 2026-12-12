@@ -16,8 +16,6 @@ import (
 	"unicode/utf8"
 )
 
-const resultPrefix = "AIW/1\n"
-
 // Keep draining pipes after reaching the model's output limit.
 type capture struct {
 	buf       bytes.Buffer
@@ -25,7 +23,7 @@ type capture struct {
 }
 
 func (b *capture) Write(p []byte) (int, error) {
-	n := min(len(p), (64<<10)+len(resultPrefix)-b.buf.Len())
+	n := min(len(p), 64<<10-b.buf.Len())
 	b.truncated = b.truncated || n < len(p)
 	b.buf.Write(p[:n])
 	return len(p), nil
@@ -57,18 +55,6 @@ func commands(reply message) ([]string, error) {
 }
 
 func (s *session) bash(parent context.Context, command string) (string, error) {
-	path := os.Getenv("AIW_EXECUTOR")
-	if !filepath.IsAbs(path) || within(s.project, path) {
-		return "", errors.New("set AIW_EXECUTOR to a trusted absolute path outside the project")
-	}
-	real, err := filepath.EvalSymlinks(path)
-	info, statErr := os.Lstat(path)
-	if err != nil || real != path || statErr != nil || !info.Mode().IsRegular() || info.Mode()&0022 != 0 {
-		return "", errors.New("AIW_EXECUTOR must be a canonical file not writable by group or others")
-	}
-	if !utf8.ValidString(s.project) || !utf8.ValidString(s.dir.Name()) {
-		return "", errors.New("executor paths must be UTF-8")
-	}
 	history := filepath.Join(s.dir.Name(), "session.json")
 	view := filepath.Join(s.dir.Name(), "context.json")
 	if err := writeJSON(view, s.View); err != nil {
@@ -78,26 +64,35 @@ func (s *session) bash(parent context.Context, command string) (string, error) {
 
 	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
-	request, _ := json.Marshal(map[string]string{
-		"project": s.project, "history": history, "context": view, "command": command,
-	})
-	cmd := exec.CommandContext(ctx, path, "--aiw-bash-v1")
-	cmd.Stdin = bytes.NewReader(request)
-	cmd.Dir = "/"
-	cmd.Env = []string{}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+	cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-c", command)
+	cmd.Dir = s.Work
+	for _, env := range cmd.Environ() {
+		if !strings.HasPrefix(env, "AIW_API_KEY=") {
+			cmd.Env = append(cmd.Env, env)
+		}
+	}
+	cmd.Env = append(cmd.Env, "AIW_HISTORY="+history, "AIW_CONTEXT="+view)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	cmd.Cancel = func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
 	cmd.WaitDelay = 2 * time.Second
 	var out capture
 	cmd.Stdout = &out
-	err = cmd.Run()
+	cmd.Stderr = &out
+	err := cmd.Run()
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	body, ok := strings.CutPrefix(out.buf.String(), resultPrefix)
 	var exit *exec.ExitError
-	if !ok || err != nil && (!errors.As(err, &exit) || !exit.Exited()) {
-		return "", errors.New("AIW_EXECUTOR failed or returned no Bash result")
+	if err != nil && !errors.As(err, &exit) {
+		return "", err
 	}
+	body := out.buf.String()
 	if out.truncated {
 		body += "\n[truncated]"
 	}

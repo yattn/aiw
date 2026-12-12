@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,43 +26,12 @@ test -z "$AIW_API_KEY"
 printf '%s\n' '#include <stdio.h>' 'int main(void) { printf("%d\n", 6 * 7); }' > answer.c
 gcc -std=c11 -Wall -Werror answer.c -o answer
 ./answer`
-	saveView = `grep -q create "$1" && echo '{"from":1,"notes":"summary"}' > "$2" && echo saved`
-	badView  = `echo '{"from":9}' > "$2" && exit 7`
-	checkLog = `grep -q complete "$1"`
-	pause    = `echo "$$" >> signal; exec sleep 10`
+	saveView = `grep -q create "$AIW_HISTORY" && echo '{"from":1,"notes":"summary"}' > "$AIW_CONTEXT" && echo saved`
+	badView  = `echo '{"from":9}' > "$AIW_CONTEXT" && exit 7`
+	checkLog = `grep -q complete "$AIW_HISTORY"`
+	pause    = `(sleep 2; touch escaped) & echo "$$" >> signal; wait`
 	vimTool  = `echo vim-tool`
 )
-
-// Run only these fixed test scripts, never arbitrary input from the caller.
-func TestMain(m *testing.M) {
-	if len(os.Args) != 2 || os.Args[1] != "--aiw-bash-v1" {
-		os.Exit(m.Run())
-	}
-	var q map[string]string
-	cwd, _ := os.Getwd()
-	bin, err := os.Executable()
-	root := filepath.Dir(bin)
-	if err != nil || cwd != "/" || len(os.Environ()) != 0 || json.NewDecoder(os.Stdin).Decode(&q) != nil ||
-		len(q) != 4 || q["project"] != filepath.Join(root, "work") ||
-		filepath.Dir(filepath.Dir(q["history"])) != filepath.Join(root, "state", "aiw") ||
-		q["context"] != filepath.Join(filepath.Dir(q["history"]), "context.json") {
-		os.Exit(1)
-	}
-	history, err := os.ReadFile(q["history"])
-	if err != nil || !bytes.Contains(history, []byte("interrupted;")) && !bytes.Contains(history, []byte("complete")) {
-		os.Exit(1)
-	}
-	fmt.Fprint(os.Stderr, "executor diagnostic")
-	for _, script := range []string{buildC, saveView, badView, checkLog, pause, vimTool} {
-		if q["command"] == script && os.Chdir(q["project"]) == nil {
-			fmt.Print("AIW/1\n")
-			syscall.Exec("/bin/bash", []string{"bash", "--noprofile", "--norc", "-c", "exec 2>&1\n" + script,
-				"fixture", q["history"], q["context"]}, []string{"PATH=/usr/bin:/bin", "TMPDIR=."})
-			break
-		}
-	}
-	os.Exit(1)
-}
 
 func fixture(t *testing.T, respond func(http.ResponseWriter, *http.Request, []message)) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -83,21 +53,7 @@ func fixture(t *testing.T, respond func(http.ResponseWriter, *http.Request, []me
 		respond(w, r, q.Messages)
 	}))
 	t.Cleanup(srv.Close)
-	executor, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A group-writable build (umask 002) isn't a trusted executor.
-	data, err := os.ReadFile(executor)
-	if err != nil {
-		t.Fatal(err)
-	}
 	root := t.TempDir()
-	executor = filepath.Join(root, "executor")
-	if err := os.WriteFile(executor, data, 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("AIW_EXECUTOR", executor)
 	t.Setenv("AIW_MODEL", "test")
 	t.Setenv("AIW_ENDPOINT", srv.URL)
 	t.Setenv("AIW_API_KEY", "private-fixture")
@@ -172,7 +128,7 @@ func TestLoop(t *testing.T) {
 	}
 	path := filepath.Join(s.dir.Name(), "session.json")
 	// Reopen a previous-format checkpoint with notes whose JSON exceeds 64 KiB.
-	s.Work = s.project
+	s.Work = fmt.Sprintf("%x", sha256.Sum256([]byte(s.Work)))
 	notes := strings.Repeat("<b></b>", 4200)
 	s.View.Notes = notes
 	if err := s.save(); err != nil {
@@ -190,30 +146,12 @@ func TestLoop(t *testing.T) {
 	if err != nil || output != "exit 0\n" || s.View.Notes != notes {
 		t.Fatalf("bad history or context: %v %s", err, output)
 	}
-	valid := os.Getenv("AIW_EXECUTOR")
-	alias := filepath.Join(t.TempDir(), "linked")
-	if err := os.Symlink(valid, alias); err != nil {
-		t.Fatal(err)
-	}
-	local := filepath.Join(s.project, "local")
-	if err := os.Link(valid, local); err != nil {
-		t.Fatal(err)
-	}
-	for _, executor := range []string{"", "relative", valid + ".missing", local, alias, "/usr/bin/true"} {
-		t.Setenv("AIW_EXECUTOR", executor)
-		if _, err := s.bash(t.Context(), vimTool); err == nil {
-			t.Fatalf("accepted invalid executor %q", executor)
-		}
-	}
-	t.Setenv("AIW_EXECUTOR", valid)
-	if err := os.Chmod(valid, 0720); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.bash(t.Context(), vimTool); err == nil {
-		t.Fatal("ran a group-writable executor")
+	output, err = s.bash(t.Context(), `printf out; printf err >&2; exit 7`)
+	if err != nil || output != "exit 7\nouterr" {
+		t.Fatalf("combined output: %v %q", err, output)
 	}
 	raw, err := os.ReadFile(path)
-	if err != nil || bytes.Contains(raw, []byte("private-fixture")) || bytes.Contains(raw, []byte(s.project)) {
+	if err != nil || bytes.Contains(raw, []byte("private-fixture")) {
 		t.Fatal("session read or host data leak")
 	}
 	s.dir.Close()
@@ -228,13 +166,12 @@ func TestLoop(t *testing.T) {
 	if _, err := openSession("../escape"); err == nil {
 		t.Fatal("invalid session name")
 	}
-	link := filepath.Join(t.TempDir(), "home")
-	if err := os.Symlink(s.project, link); err != nil {
+	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", link)
-	if _, err := openSession("other"); err == nil {
-		t.Fatal("accepted home as project")
+	t.Chdir(t.TempDir())
+	if _, err := openSession("trial"); err == nil {
+		t.Fatal("accepted session in another project")
 	}
 }
 
@@ -284,6 +221,10 @@ func TestInterruptedBash(t *testing.T) {
 	if after, err := os.ReadFile("signal"); err != nil || !bytes.Equal(before, after) {
 		t.Fatal("replayed interrupted command")
 	}
+	time.Sleep(2100 * time.Millisecond)
+	if _, err := os.Stat("escaped"); !os.IsNotExist(err) {
+		t.Fatalf("child survived cancellation: %v", err)
+	}
 }
 
 func TestFailures(t *testing.T) {
@@ -320,7 +261,7 @@ func TestFailures(t *testing.T) {
 	}
 	var output capture
 	output.Write(make([]byte, 1<<20))
-	if !output.truncated || output.buf.Len() != (64<<10)+len(resultPrefix) {
+	if !output.truncated || output.buf.Len() != 64<<10 {
 		t.Fatal("unbounded command output")
 	}
 }

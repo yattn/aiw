@@ -5,26 +5,13 @@ Build with `go build -o aiw .` and put `aiw` on PATH.
 
 ## Bash
 
-Run as an ordinary Linux user **in a disposable project directory**. Sending a prompt
-authorizes Bash to change the whole directory without confirmation. Keep secrets,
-sockets, external hard links and mounts out of it. Review changes before using them.
+Bash runs directly in the project directory with the user's permissions and
+network access. There is no built-in isolation or confirmation. Use an external
+container or VM if isolation is needed. The command inherits the environment
+except AIW_API_KEY; this does not protect credentials accessible to the user.
 Tool output and conversation history go to the configured model.
 
-For automatic Bash calls, set `AIW_EXECUTOR` to a trusted external executable
-(canonical absolute path outside the project, not group- or world-writable).
-Aiw does not provide or verify isolation. Provision the executor separately;
-without it, Bash calls fail instead of running on the host.
-
-Aiw starts it once per call with argument `--aiw-bash-v1`, cwd `/` and empty
-environment. Stdin is one JSON object with four strings: `command` and absolute
-paths `project`, `history`, `context`. The executor must:
-
-- Run Bash once in the authorized project as `/work`, with only that project
-  and `/aiw/context.json` writable persistent storage. Expose history read-only
-  as `/aiw/history.json`. Deny network, host credentials and host processes.
-  Kill all children when the executor exits or is killed.
-- Write `AIW/1\n` to stdout followed by combined Bash output and return Bash's
-  exit status. On launch failure omit the prefix. Executor stderr is discarded.
+Cancellation kills the command's process group, not detached processes.
 
 ## Use
 
@@ -50,7 +37,7 @@ next request until a final answer or interruption. Each request reports elapsed
 time and available token/cost data. Limits: 32 requests per prompt, 5 minutes
 per request, 2 minutes and 64 KiB of combined output per command.
 
-The model can read `Turns` in `/aiw/history.json` and edit `/aiw/context.json` in place.
+The model can read `Turns` in `$AIW_HISTORY` and edit `$AIW_CONTEXT`.
 `{"from":0,"notes":""}` selects a suffix of turns plus up to 32 KiB of notes.
 Invalid edits leave the previous selection intact. No automatic compression;
 start another session if the provider rejects a full context.
