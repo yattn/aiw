@@ -39,7 +39,7 @@ next request until a final answer or interruption. Each request reports elapsed
 time and available token/cost data. Limits: 32 requests per prompt, 5 minutes
 per request, 2 minutes and 64 KiB of combined output per command.
 
-The model can read `/aiw/history.json` and overwrite `/aiw/context.json` in place
-with `{"from":0,"notes":""}` to select a suffix of turns plus a summary.
+The model can read `Turns` in `/aiw/history.json` and edit `/aiw/context.json` in place.
+`{"from":0,"notes":""}` selects a suffix of turns plus up to 32 KiB of notes.
 Invalid edits leave the previous selection intact. No automatic compression;
 start another session if the provider rejects a full context.

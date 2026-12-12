@@ -54,13 +54,8 @@ func commands(reply message) ([]string, error) {
 }
 
 func (s *session) bash(parent context.Context, command string) (string, error) {
-	// The session lock keeps these projections private to one command.
-	history := filepath.Join(s.dir.Name(), "history.json")
+	history := filepath.Join(s.dir.Name(), "session.json")
 	view := filepath.Join(s.dir.Name(), "context.json")
-	if err := writeJSON(history, s.Turns); err != nil {
-		return "", err
-	}
-	defer os.Remove(history)
 	if err := writeJSON(view, s.View); err != nil {
 		return "", err
 	}
@@ -82,7 +77,7 @@ func (s *session) bash(parent context.Context, command string) (string, error) {
 		args = append([]string{"/usr/bin/unshare", "--user", "--map-current-user", "--net", "--", bwrap}, common...)
 	}
 	args = append(args,
-		"--bind", s.Work, "/work", "--ro-bind", history, "/aiw/history.json", "--bind", view, "/aiw/context.json",
+		"--bind", s.project, "/work", "--ro-bind", history, "/aiw/history.json", "--bind", view, "/aiw/context.json",
 		"--chdir", "/work", "--", "/bin/bash", "--noprofile", "--norc", "-c", command)
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/tmp", "LANG=C.UTF-8"}
@@ -106,9 +101,11 @@ func (s *session) bash(parent context.Context, command string) (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, 65537))
+	// A byte of notes can take six bytes as a JSON escape. Include the fields and index.
+	const maxView = 6*maxNotes + 64
+	raw, err := io.ReadAll(io.LimitReader(f, maxView+1))
 	next := selection{From: -1}
-	if err != nil || len(raw) > 65536 || decode(raw, &next) != nil || !next.valid(len(s.Turns)) {
+	if err != nil || len(raw) > maxView || decode(raw, &next) != nil || !next.valid(len(s.Turns)) {
 		result += "\n[invalid context edit; previous selection kept]"
 	} else {
 		s.View = next

@@ -102,11 +102,30 @@ func TestLoop(t *testing.T) {
 		t.Fatal("concurrent writer")
 	}
 	path := filepath.Join(s.dir.Name(), "session.json")
-	s.dir.Close()
-	raw, err := os.ReadFile(path)
-	if err != nil || bytes.Contains(raw, []byte("private-fixture")) {
-		t.Fatal("session read or key leak")
+	// Reopen a previous-format checkpoint with notes whose JSON exceeds 64 KiB.
+	s.Work = s.project
+	notes := strings.Repeat("<b></b>", 4200)
+	s.View.Notes = notes
+	if err := s.save(); err != nil {
+		t.Fatal(err)
 	}
+	s.dir.Close()
+	s, err = openSession("trial")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.save(); err != nil {
+		t.Fatal(err)
+	}
+	output, err := s.bash(t.Context(), "test ! -w /aiw/history.json && grep -q complete /aiw/history.json")
+	if err != nil || output != "exit 0\n" || s.View.Notes != notes {
+		t.Fatalf("bad history or context: %v %s", err, output)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || bytes.Contains(raw, []byte("private-fixture")) || bytes.Contains(raw, []byte(s.project)) {
+		t.Fatal("session read or host data leak")
+	}
+	s.dir.Close()
 	for _, bad := range [][]byte{raw[:len(raw)/2], bytes.Replace(raw, []byte(`"from":1`), []byte(`"from":null`), 1)} {
 		if err := os.WriteFile(path, bad, 0600); err != nil {
 			t.Fatal(err)
@@ -119,7 +138,7 @@ func TestLoop(t *testing.T) {
 		t.Fatal("invalid session name")
 	}
 	link := filepath.Join(t.TempDir(), "home")
-	if err := os.Symlink(s.Work, link); err != nil {
+	if err := os.Symlink(s.project, link); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", link)
