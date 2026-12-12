@@ -16,6 +16,12 @@ jobs:
           go-version-file: go.mod
           cache: false
       - run: sudo apt-get update && sudo apt-get install -y bubblewrap vim
+      - name: Check sandbox
+        run: |
+          sysctl -e kernel.apparmor_restrict_unprivileged_userns
+          unshare --user --map-current-user --net -- \
+            bwrap --unshare-pid --ro-bind /usr /usr --symlink usr/lib /lib \
+            --symlink usr/lib64 /lib64 -- /usr/bin/true
       - run: |
           go vet ./...
           go test -race ./...
