@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"unicode"
 )
@@ -30,45 +29,27 @@ func execute(ctx context.Context, name, prompt string, started, emit func(string
 	return s.run(ctx, m, prompt, emit)
 }
 
-func receive(in *json.Decoder) (int, string, bool, error) {
-	var id int
-	var request struct {
-		Prompt string
-		Cancel bool
-	}
-	pair := []any{&id, &request}
-	if err := in.Decode(&pair); err != nil || len(pair) != 2 || id <= 0 {
-		return 0, "", false, errors.New("invalid Vim request")
-	}
-	return id, request.Prompt, request.Cancel, nil
-}
-
-// One Vim job per prompt. Keep reading so cancellation also works during I/O.
+// One Vim job per prompt. Closing the input cancels work without closing output.
 func vim(name string) error {
-	in := json.NewDecoder(os.Stdin)
-	id, prompt, stop, err := receive(in)
-	if err != nil || stop {
-		return errors.New("expected a prompt")
+	var id int
+	var prompt string
+	pair := []any{&id, &prompt}
+	if err := json.NewDecoder(os.Stdin).Decode(&pair); err != nil || len(pair) != 2 || id <= 0 {
+		return errors.New("invalid Vim request")
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	go func() {
+		io.Copy(io.Discard, os.Stdin)
+		cancel()
+	}()
 	out := json.NewEncoder(os.Stdout)
-	var mu sync.Mutex
 	send := func(n int, key, value string) {
-		mu.Lock()
-		defer mu.Unlock()
 		if out.Encode([]any{n, map[string]string{key: value}}) != nil {
 			cancel()
 		}
 	}
-	go func() {
-		n, _, stop, err := receive(in)
-		if err == nil && stop {
-			send(n, "status", "cancelling")
-		}
-		cancel()
-	}()
-	err = execute(ctx, name, prompt, func(id string) { send(0, "session", id) }, func(t string) { send(0, "text", t) })
+	err := execute(ctx, name, prompt, func(id string) { send(0, "session", id) }, func(t string) { send(0, "text", t) })
 	if errors.Is(err, context.Canceled) {
 		send(id, "status", "cancelled")
 	} else if err != nil {

@@ -101,9 +101,6 @@ func (m model) ask(ctx context.Context, history []message, emit func(string)) (m
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return message{}, usage{}, ctx.Err()
-		}
 		return message{}, usage{}, errors.New("model request failed (check URL, network and timeout)")
 	}
 	defer resp.Body.Close()

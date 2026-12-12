@@ -130,7 +130,7 @@ def Send(count: number, start: number, last: number)
             Finish('cannot start aiw')
             return
         endif
-        ch_sendexpr(worker, {prompt: prompt}, {callback: Done})
+        ch_sendexpr(worker, prompt, {callback: Done})
     catch
         if job_status(worker) == 'run'
             job_stop(worker)
@@ -141,7 +141,7 @@ enddef
 
 def Cancel()
     if busy
-        ch_sendexpr(worker, {cancel: true}, {callback: Stream})
+        ch_close_in(worker)
     endif
 enddef
 
