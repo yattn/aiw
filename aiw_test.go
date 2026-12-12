@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -127,8 +126,7 @@ func TestLoop(t *testing.T) {
 		t.Fatal("concurrent writer")
 	}
 	path := filepath.Join(s.dir.Name(), "session.json")
-	// Reopen a previous-format checkpoint with notes whose JSON exceeds 64 KiB.
-	s.Work = fmt.Sprintf("%x", sha256.Sum256([]byte(s.Work)))
+	// Reopen a checkpoint with notes whose JSON exceeds 64 KiB.
 	notes := strings.Repeat("<b></b>", 4200)
 	s.View.Notes = notes
 	if err := s.save(); err != nil {

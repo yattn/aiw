@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,7 +88,7 @@ func openSession(name string) (*session, error) {
 	raw, err := os.ReadFile(filepath.Join(path, "session.json"))
 	if os.IsNotExist(err) {
 		s.View.From = 0
-	} else if err != nil || decode(raw, s) != nil || !s.valid() || s.Work != work && s.Work != fmt.Sprintf("%x", sha256.Sum256([]byte(work))) {
+	} else if err != nil || decode(raw, s) != nil || !s.valid() || s.Work != work {
 		dir.Close()
 		return nil, errors.New("unreadable session or different project")
 	}
