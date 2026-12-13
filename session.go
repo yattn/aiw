@@ -14,14 +14,15 @@ import (
 type turn struct {
 	User    string    `json:"user"`
 	Replies []message `json:"replies"`
+	Partial string    `json:"partial,omitempty"`
 }
 
 type session struct {
-	dir    *os.File
-	memory []message
-	Work   string
-	Turns  []turn
-	Meter  meter
+	dir     *os.File
+	Context []message
+	Work    string
+	Turns   []turn
+	Meter   meter
 }
 
 var sessionName = regexp.MustCompile("^[A-Za-z0-9_-]{1,64}$")
@@ -71,11 +72,6 @@ func history(path, work string) (*session, error) {
 	if json.Unmarshal(raw, &s) != nil || s.Work != work || len(s.Turns) == 0 {
 		return nil, errors.New("unreadable session or different project")
 	}
-	for _, t := range s.Turns {
-		if strings.TrimSpace(t.User) == "" || !validMessages(t.Replies) {
-			return nil, errors.New("invalid history")
-		}
-	}
 	return &s, nil
 }
 
@@ -113,8 +109,17 @@ func sessions(name string) error {
 		if err != nil {
 			continue
 		}
-		if s, err := history(path, work); err == nil {
-			line, _, _ := strings.Cut(strings.TrimSpace(s.Turns[0].User), "\n")
+		// Decode only the project and the first prompt, skipping replies and context.
+		var head struct {
+			Work  string
+			Turns [1]struct{ User string }
+		}
+		raw, err := os.ReadFile(filepath.Join(path, "session.json"))
+		if err != nil || json.Unmarshal(raw, &head) != nil || head.Work != work {
+			continue
+		}
+		line, _, _ := strings.Cut(strings.TrimSpace(head.Turns[0].User), "\n")
+		if line != "" {
 			list = append(list, summary{e.Name(), line})
 		}
 	}
@@ -144,20 +149,12 @@ func openSession(name string) (*session, error) {
 		dir.Close()
 		return nil, errors.New("session is busy")
 	}
-	contextPath := filepath.Join(path, "context.json")
 	s, err := history(path, work)
 	if os.IsNotExist(err) {
-		if _, err := os.Lstat(contextPath); !os.IsNotExist(err) {
-			dir.Close()
-			return nil, errors.New("context exists without session history")
-		}
 		return &session{dir: dir, Work: work}, nil
 	}
-	if err == nil {
-		s.memory, err = readContext(contextPath)
-		if os.IsNotExist(err) {
-			err = nil
-		}
+	if err == nil && (s.Context == nil || !validMessages(s.Context)) {
+		err = errors.New("invalid or missing session context")
 	}
 	if err != nil {
 		dir.Close()
@@ -168,13 +165,14 @@ func openSession(name string) (*session, error) {
 }
 
 // A crash must not truncate the last complete checkpoint.
-func writeJSON(path string, v any) error {
+func (s *session) save() error {
+	path := filepath.Join(s.dir.Name(), "session.json")
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".save-")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	err = json.NewEncoder(tmp).Encode(v)
+	err = json.NewEncoder(tmp).Encode(s)
 	if err == nil {
 		err = tmp.Sync()
 	}
@@ -185,11 +183,4 @@ func writeJSON(path string, v any) error {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
-}
-
-func (s *session) save() error {
-	if err := writeJSON(filepath.Join(s.dir.Name(), "context.json"), s.memory); err != nil {
-		return err
-	}
-	return writeJSON(filepath.Join(s.dir.Name(), "session.json"), s)
 }

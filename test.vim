@@ -35,20 +35,15 @@ Wait('^\[cancelled\]$')
 bwipeout!
 
 setline(1, ['ignore', 'selected'])
-try
-    :2AiwSend
-    assert_report('accepted unsaved files')
-catch /Save modified files/
-endtry
-assert_equal('selected', getline(2))
-setlocal nomodified
+var source = bufnr()
+assert_true(&modified)
 var api_key = $AIW_API_KEY
 $AIW_API_KEY = ''
 assert_equal([{id: 'sample', prompt: 'first'}], json_decode(system('aiw -sessions')))
 feedkeys("1\<CR>", 't')
 AiwSessions
 $AIW_API_KEY = api_key
-for text in ['first', 'second', '$ echo vim-tool', 'vim-tool', 'complete', 'cancel']
+for text in ['first', 'second', '[tool arguments] {"command":"touch invalid"} junk', '$ echo vim-tool', 'vim-tool', 'complete', 'cancel', '[interrupted]', 'partial']
     assert_true(index(getline(1, '$'), text) >= 0, text)
 endfor
 assert_equal('', getline('$'))
@@ -61,6 +56,8 @@ wincmd p
 Aiw
 Wait('^\[done\]$')
 assert_true(index(getline(1, '$'), 'selected') >= 0)
+assert_true(getbufvar(source, '&modified'))
+assert_equal(['selected'], getbufline(source, 2))
 
 var previous = bufnr()
 setline('$', 'unsent')

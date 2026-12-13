@@ -74,6 +74,19 @@ def Read(args: string): list<any>
     return json_decode(result)
 enddef
 
+def Command(raw: string): string
+    var args: any
+    try
+        args = json_decode(raw)
+    catch
+        return '[tool arguments] ' .. raw
+    endtry
+    if type(args) == v:t_dict && type(get(args, 'command')) == v:t_string
+        return '$ ' .. args.command
+    endif
+    return '[tool arguments] ' .. raw
+enddef
+
 def History(name: string): list<string>
     if name == ''
         return []
@@ -90,10 +103,13 @@ def History(name: string): list<string>
                 extend(lines, split(msg.content, "\n", true))
             endif
             for call in get(msg, 'tool_calls', [])
-                var raw = call.function.arguments
-                extend(lines, split('$ ' .. get(json_decode(raw), 'command', raw), "\n", true))
+                extend(lines, split(Command(call.function.arguments), "\n", true))
             endfor
         endfor
+        if has_key(turn, 'partial')
+            add(lines, '[interrupted]')
+            extend(lines, split(turn.partial, "\n", true))
+        endif
         add(lines, '')
     endfor
     return lines
@@ -141,12 +157,6 @@ def Send(count: number, start: number, last: number)
         echoerr 'Directory changed; run :Aiw here first'
         return
     endif
-    for buf in getbufinfo({bufmodified: 1})
-        if getbufvar(buf.bufnr, '&buftype') == ''
-            echoerr 'Save modified files first'
-            return
-        endif
-    endfor
     var prompt: string
     if count > 0
         prompt = join(getline(start, last), "\n")

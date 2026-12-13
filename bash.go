@@ -16,19 +16,6 @@ import (
 	"unicode/utf8"
 )
 
-// Keep draining pipes after reaching the model's output limit.
-type capture struct {
-	buf       bytes.Buffer
-	truncated bool
-}
-
-func (b *capture) Write(p []byte) (int, error) {
-	n := min(len(p), 64<<10-b.buf.Len())
-	b.truncated = b.truncated || n < len(p)
-	b.buf.Write(p[:n])
-	return len(p), nil
-}
-
 func decode(p []byte, v any) error {
 	d := json.NewDecoder(bytes.NewReader(p))
 	d.DisallowUnknownFields()
@@ -38,20 +25,15 @@ func decode(p []byte, v any) error {
 	return nil
 }
 
-func commands(reply message) ([]string, error) {
-	var result []string
-	seen := map[string]bool{}
-	for _, c := range reply.Calls {
-		var args struct{ Command string }
-		if c.ID == "" || seen[c.ID] || c.Type != "function" || c.Function.Name != "bash" ||
-			decode([]byte(c.Function.Arguments), &args) != nil || strings.TrimSpace(args.Command) == "" ||
-			strings.ContainsRune(args.Command, 0) {
-			return nil, errors.New("invalid bash call")
-		}
-		seen[c.ID] = true
-		result = append(result, args.Command)
+func command(c call) (string, error) {
+	if c.Function.Name != "bash" {
+		return "", errors.New("unknown tool")
 	}
-	return result, nil
+	var args struct{ Command string }
+	if decode([]byte(c.Function.Arguments), &args) != nil || strings.TrimSpace(args.Command) == "" || strings.ContainsRune(args.Command, 0) {
+		return "", errors.New("invalid bash arguments: expected a nonempty command string")
+	}
+	return args.Command, nil
 }
 
 func (s *session) bash(parent context.Context, command string, memory []message) (string, []message, error) {
@@ -87,10 +69,7 @@ func (s *session) bash(parent context.Context, command string, memory []message)
 		return err
 	}
 	cmd.WaitDelay = 2 * time.Second
-	var out capture
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	err = cmd.Run()
+	out, err := cmd.CombinedOutput()
 	if parent.Err() != nil {
 		return "", nil, parent.Err()
 	}
@@ -98,11 +77,7 @@ func (s *session) bash(parent context.Context, command string, memory []message)
 	if err != nil && !errors.As(err, &exit) {
 		return "", nil, err
 	}
-	body := out.buf.String()
-	if out.truncated {
-		body += "\n[truncated]"
-	}
-	result := fmt.Sprintf("exit %d\n%s", cmd.ProcessState.ExitCode(), body)
+	result := fmt.Sprintf("exit %d\n%s", cmd.ProcessState.ExitCode(), out)
 	edited, err := readContext(view)
 	if err != nil {
 		result += "\n[invalid context edit; previous context kept]"
@@ -129,10 +104,28 @@ func readContext(path string) ([]message, error) {
 	return messages, nil
 }
 
-// Tool calls and their results must travel together in Chat Completions.
+// Check the protocol envelope independently of execution arguments.
+func callIDs(calls []call) (map[string]bool, bool) {
+	ids := make(map[string]bool, len(calls))
+	for _, c := range calls {
+		if c.ID == "" || ids[c.ID] || c.Type != "function" || c.Function.Name == "" {
+			return nil, false
+		}
+		ids[c.ID] = true
+	}
+	return ids, true
+}
+
 func validMessages(messages []message) bool {
-	for i := 0; i < len(messages); i++ {
-		m := messages[i]
+	var pending map[string]bool
+	for _, m := range messages {
+		if len(pending) > 0 {
+			if m.Role != "tool" || !pending[m.ID] || len(m.Calls) != 0 {
+				return false
+			}
+			delete(pending, m.ID)
+			continue
+		}
 		if m.ID != "" {
 			return false
 		}
@@ -142,18 +135,13 @@ func validMessages(messages []message) bool {
 				return false
 			}
 		case "assistant":
-			if _, err := commands(m); err != nil {
+			var ok bool
+			if pending, ok = callIDs(m.Calls); !ok {
 				return false
-			}
-			for _, c := range m.Calls {
-				i++
-				if i >= len(messages) || messages[i].Role != "tool" || messages[i].ID != c.ID || len(messages[i].Calls) != 0 {
-					return false
-				}
 			}
 		default:
 			return false
 		}
 	}
-	return true
+	return len(pending) == 0
 }

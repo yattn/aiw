@@ -25,7 +25,8 @@ func execute(ctx context.Context, name, prompt string, started, emit func(string
 		return err
 	}
 	defer s.dir.Close()
-	started(filepath.Base(s.dir.Name()))
+	m.session = filepath.Base(s.dir.Name())
+	started(m.session)
 	return s.run(ctx, m, prompt, emit)
 }
 
