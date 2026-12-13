@@ -1,45 +1,58 @@
 # Specification
 
-KISS first: one Go executable, standard library, no daemon, custom UI or plugin framework.
+Aiw is a single Go executable using the standard library and Vim's native UI.
 Build with `go build -o aiw .` and put `aiw` on PATH.
-
-## Bash
-
-Bash runs directly in the project directory with the user's permissions and
-network access. There is no built-in isolation or confirmation. Use an external
-container or VM if isolation is needed. The command inherits the environment
-except AIW_API_KEY; this does not protect credentials accessible to the user.
-Tool output and conversation history go to the configured model.
-
-Cancellation kills the command's process group, not detached processes.
-There is no fixed execution deadline or model request count; cancel a stuck or
-unwanted run. API usage can accumulate until cancellation or completion.
 
 ## Use
 
-Set `AIW_MODEL`, `AIW_API_KEY` and optionally `AIW_ENDPOINT` (full streaming
-Chat Completions URL, default `https://api.openai.com/v1/chat/completions`;
-loopback HTTP also works without a key). For OpenCode Go use
+Set `AIW_MODEL` and `AIW_API_KEY`. `AIW_ENDPOINT` defaults to
+`https://api.openai.com/v1/chat/completions`. For OpenCode Go use
 `https://opencode.ai/inference/go/openai/v1/chat/completions`.
+Loopback HTTP works without a key. A nonempty `AIW_REASONING_EFFORT` is sent
+as `reasoning_effort` unchanged.
 
-- Headless: `aiw [-session ID] 'prompt'` or pipe a prompt. Ctrl-C cancels.
-- Vim/GVim 9 with Vim9 script, jobs and channels: put this repository on
-  `runtimepath`. `:Aiw [ID]` opens the chat. Type a multiline prompt at the end
-  and run `:AiwSend`, or send selected lines with `:'<,'>AiwSend`.
-  `:AiwCancel` interrupts the job. Save files first and check changes before saving again.
-  Each prompt uses a short-lived job with native asynchronous JSON channels over stdio.
-  Switching sessions closes the old chat buffer; unsent prompts must be cleared or sent first.
-- Reuse the displayed ID in the same directory to continue. Sessions checkpoint
-  under `$XDG_STATE_HOME/aiw` (default `~/.local/state/aiw`). Interrupted commands
-  may have changed files; they are not replayed.
+Run `aiw [-session ID] 'prompt'` or pipe a prompt. Ctrl-C cancels.
+For Vim/GVim 9 with Vim9 script, jobs and channels, put this repository on
+`runtimepath`. Each prompt uses a short-lived job with a JSON channel.
 
-## Loop
+- `:Aiw [ID]` opens the chat. `:AiwSessions` selects a session in this project.
+  Both show saved messages. Clear or send unsent text before switching.
+- Type at the end and run `:AiwSend`, or send selected lines with `:'<,'>AiwSend`.
+  Save files first and check changes before saving again. `:AiwCancel` interrupts.
+- `:AiwModel [name]` and `:AiwReasoning [effort]` set overrides for subsequent
+  jobs in this Vim. Omit the argument to edit the value. Clear the effort
+  to use the provider default.
 
-The model chooses how to work. Only complete Bash calls run; results feed the
-next request until a final answer or interruption. Each request reports elapsed
-time and available token/cost data. Bash output is capped at 64 KiB per command.
+## Sessions
 
-The model can read `Turns` in `$AIW_HISTORY` and edit `$AIW_CONTEXT`.
-`{"from":0,"notes":""}` selects a suffix of turns plus notes (256 KiB JSON limit).
-Invalid edits leave the previous selection intact. No automatic compression;
-start another session if the provider rejects a full context.
+Reuse an ID in the same working directory. `aiw -sessions` lists IDs and first
+prompt lines. `aiw -history ID` reads turns. Both return JSON without an API key.
+
+Under `$XDG_STATE_HOME/aiw/ID` (default `~/.local/state/aiw/ID`), `session.json`
+holds the full log and usage. `context.json` holds the messages sent to the
+model. An existing log without a context file opens with a notice and empty
+memory. Saved turns remain available.
+
+Bash can read `Turns` in `$AIW_HISTORY`. `$AIW_CONTEXT` is an editable copy of
+the Chat Completions message array. The model can replace, reorder or delete
+messages, including the latest prompt. Keep each tool call with its result.
+Invalid edits leave the previous array intact. Aiw appends the current assistant
+reply and tool results after edits and supplies a system header on each request.
+If the provider rejects a full context, shorten `context.json` or start a new session.
+
+## Execution
+
+Bash runs directly in the project with the user's permissions and network access.
+There is no built-in isolation or confirmation. Use a container or VM if needed.
+Bash inherits the environment except `AIW_API_KEY`. Other user-accessible
+credentials remain accessible. Tool output and context go to the configured model.
+
+Only complete calls run. Output is capped at 64 KiB per command. Cancellation
+kills the command's process group. Detached processes may survive and files
+may have changed. Aiw never replays commands. There is no fixed execution
+deadline or limit on model calls.
+
+Transient network and HTTP errors before visible output get up to two retries
+after 1 and 2 seconds, or longer if requested by `Retry-After`. Waiting is cancellable.
+The meter shows reported session totals, last prompt tokens and window size
+when available, and elapsed time for this prompt. Missing values show as `?`.

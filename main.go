@@ -71,8 +71,13 @@ func safe(s string) string {
 
 func run() error {
 	name := flag.String("session", "", "start or resume this session")
+	list := flag.Bool("sessions", false, "list sessions in this project as JSON")
+	log := flag.String("history", "", "show the session transcript as JSON")
 	channel := flag.Bool("vim", false, "read from a Vim JSON channel")
 	flag.Parse()
+	if *list || *log != "" {
+		return sessions(*log)
+	}
 	if *channel {
 		return vim(*name)
 	}

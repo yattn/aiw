@@ -8,10 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 )
 
 type message struct {
@@ -35,28 +38,62 @@ type usage struct {
 	Completion *int     `json:"completion_tokens"`
 	Total      *int     `json:"total_tokens"`
 	Cost       *float64 `json:"cost"`
+	Window     *int     `json:"context_window"`
+	Details    struct {
+		Cached *int `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
 }
 
-func (u usage) String() string {
-	var s []string
-	if u.Total != nil {
-		s = append(s, fmt.Sprintf("%d tokens", *u.Total))
-	} else if u.Prompt != nil && u.Completion != nil {
-		s = append(s, fmt.Sprintf("%d in / %d out", *u.Prompt, *u.Completion))
+type meter struct {
+	Reported usage
+	Context  *int
+}
+
+func sum[T int | float64](a, b *T) *T {
+	if a == nil {
+		return b
 	}
+	if b == nil {
+		return a
+	}
+	v := *a + *b
+	return &v
+}
+
+func (m *meter) add(u usage) {
+	if u.Total == nil && u.Prompt != nil && u.Completion != nil {
+		u.Total = sum(u.Prompt, u.Completion)
+	}
+	r := &m.Reported
+	r.Prompt = sum(r.Prompt, u.Prompt)
+	r.Completion = sum(r.Completion, u.Completion)
+	r.Total = sum(r.Total, u.Total)
+	r.Details.Cached = sum(r.Details.Cached, u.Details.Cached)
+	r.Cost = sum(r.Cost, u.Cost)
+	m.Context, r.Window = u.Prompt, u.Window
+}
+
+func count(n *int) string {
+	if n == nil {
+		return "?"
+	}
+	return strconv.Itoa(*n)
+}
+
+func (m meter) String() string {
+	u := m.Reported
+	cost := "?"
 	if u.Cost != nil {
-		s = append(s, fmt.Sprintf("cost %g", *u.Cost))
+		cost = strconv.FormatFloat(*u.Cost, 'g', 8, 64)
 	}
-	if len(s) == 0 {
-		return "usage unknown"
-	}
-	return strings.Join(s, ", ")
+	return fmt.Sprintf("reported: %s tokens, %s in / %s out, %s cached, cost %s; last context %s/%s",
+		count(u.Total), count(u.Prompt), count(u.Completion), count(u.Details.Cached), cost, count(m.Context), count(u.Window))
 }
 
-type model struct{ endpoint, name, key string }
+type model struct{ endpoint, name, key, effort string }
 
 func config() (model, error) {
-	m := model{os.Getenv("AIW_ENDPOINT"), os.Getenv("AIW_MODEL"), os.Getenv("AIW_API_KEY")}
+	m := model{os.Getenv("AIW_ENDPOINT"), os.Getenv("AIW_MODEL"), os.Getenv("AIW_API_KEY"), os.Getenv("AIW_REASONING_EFFORT")}
 	if m.endpoint == "" {
 		m.endpoint = "https://api.openai.com/v1/chat/completions"
 	}
@@ -80,17 +117,44 @@ var client = http.Client{
 
 const tools = `[{"type":"function","function":{"name":"bash","description":"Run a shell command in the project.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}}]`
 
-func (m model) ask(ctx context.Context, history []message, emit func(string)) (message, usage, error) {
-	body, err := json.Marshal(map[string]any{
+func (m model) ask(ctx context.Context, history []message, meter *meter, emit func(string)) (message, error) {
+	payload := map[string]any{
 		"model": m.name, "messages": history, "tools": json.RawMessage(tools),
 		"stream": true, "stream_options": map[string]bool{"include_usage": true},
-	})
-	if err != nil {
-		return message{}, usage{}, err
 	}
+	if m.effort != "" {
+		payload["reasoning_effort"] = m.effort
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return message{}, err
+	}
+	for attempt := 0; ; attempt++ {
+		reply, u, delay, err := m.request(ctx, body, time.Second<<attempt, emit)
+		if err == nil || u != (usage{}) {
+			meter.add(u)
+		}
+		if ctx.Err() != nil {
+			return message{}, ctx.Err()
+		}
+		if delay == 0 || attempt == 2 {
+			return reply, err
+		}
+		emit(fmt.Sprintf("\n[%s; retrying in %s]\n", err, delay))
+		select {
+		case <-ctx.Done():
+			return message{}, ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+var interrupted = errors.New("interrupted model stream")
+
+func (m model) request(ctx context.Context, body []byte, delay time.Duration, emit func(string)) (message, usage, time.Duration, error) {
 	req, err := http.NewRequestWithContext(ctx, "POST", m.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return message{}, usage{}, errors.New("invalid request")
+		return message{}, usage{}, 0, errors.New("invalid request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
@@ -99,18 +163,37 @@ func (m model) ask(ctx context.Context, history []message, emit func(string)) (m
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return message{}, usage{}, errors.New("model request failed (check URL, network and timeout)")
+		var op *net.OpError
+		if !errors.As(err, &op) && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) && !os.IsTimeout(err) {
+			delay = 0
+		}
+		return message{}, usage{}, delay, errors.New("model request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		var problem struct{ Error struct{ Code string } }
 		json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&problem)
 		if problem.Error.Code == "context_length_exceeded" {
-			return message{}, usage{}, errors.New("context limit exceeded; start a new session")
+			return message{}, usage{}, 0, errors.New("context limit exceeded; shorten context.json or start a new session")
 		}
-		return message{}, usage{}, fmt.Errorf("model HTTP %d", resp.StatusCode)
+		switch resp.StatusCode {
+		case 408, 429, 500, 502, 503, 504:
+			after := resp.Header.Get("Retry-After")
+			if seconds, err := strconv.ParseUint(after, 10, 31); err == nil {
+				delay = max(delay, time.Duration(seconds)*time.Second)
+			} else if when, err := http.ParseTime(after); err == nil {
+				delay = max(delay, time.Until(when))
+			}
+		default:
+			delay = 0
+		}
+		return message{}, usage{}, delay, fmt.Errorf("model HTTP %d", resp.StatusCode)
 	}
-	return stream(resp.Body, emit)
+	reply, u, err := stream(resp.Body, emit)
+	if !errors.Is(err, interrupted) {
+		delay = 0
+	}
+	return reply, u, delay, err
 }
 
 type chunk struct {
@@ -135,7 +218,8 @@ func stream(r io.Reader, emit func(string)) (message, usage, error) {
 	var text strings.Builder
 	var finish string
 	// Bound malformed streams and never run instructions from a partial reply.
-	scan := bufio.NewScanner(io.LimitReader(r, 8<<20))
+	input := &io.LimitedReader{R: r, N: 8 << 20}
+	scan := bufio.NewScanner(input)
 	scan.Buffer(nil, 1<<20)
 	for scan.Scan() {
 		data, ok := strings.CutPrefix(scan.Text(), "data:")
@@ -183,5 +267,11 @@ func stream(r io.Reader, emit func(string)) (message, usage, error) {
 			dst.Function.Arguments += d.Function.Arguments
 		}
 	}
-	return message{}, meter, errors.New("interrupted model stream")
+	if input.N == 0 || errors.Is(scan.Err(), bufio.ErrTooLong) {
+		return message{}, meter, errors.New("model stream too large")
+	}
+	if text.Len() > 0 {
+		return message{}, meter, errors.New("interrupted model stream after partial output")
+	}
+	return message{}, meter, interrupted
 }

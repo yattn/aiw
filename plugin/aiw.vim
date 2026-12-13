@@ -6,6 +6,7 @@ var session = ''
 var project = ''
 var worker: job
 var busy = false
+var settings: dict<string> = {}
 
 def Write(text: string)
     if !bufloaded(chat)
@@ -65,6 +66,39 @@ def Wipe(buf: number)
     endif
 enddef
 
+def Read(args: string): list<any>
+    var result = system('aiw ' .. args)
+    if v:shell_error
+        throw trim(result)
+    endif
+    return json_decode(result)
+enddef
+
+def History(name: string): list<string>
+    if name == ''
+        return []
+    endif
+    var lines = ['[session: ' .. name .. ']', '']
+    for turn in Read('-history ' .. shellescape(name))
+        add(lines, '[user]')
+        extend(lines, split(turn.user, "\n", true))
+        for msg in turn.replies ?? []
+            if msg.role == 'assistant'
+                add(lines, '[assistant]')
+            endif
+            if msg.content != ''
+                extend(lines, split(msg.content, "\n", true))
+            endif
+            for call in get(msg, 'tool_calls', [])
+                var raw = call.function.arguments
+                extend(lines, split('$ ' .. get(json_decode(raw), 'command', raw), "\n", true))
+            endfor
+        endfor
+        add(lines, '')
+    endfor
+    return lines
+enddef
+
 def Show(name: string)
     if bufloaded(chat) && getcwd() == project && (name == '' || name == session)
         if bufwinid(chat) < 0
@@ -82,6 +116,7 @@ def Show(name: string)
         echoerr 'Unsent prompt in Aiw'
         return
     endif
+    var lines = History(name)
     var previous = chat
     project = getcwd()
     session = name
@@ -92,8 +127,8 @@ def Show(name: string)
     endif
     setlocal buftype=nofile bufhidden=hide noswapfile nomodeline
     autocmd BufUnload <buffer> Wipe(str2nr(expand('<abuf>')))
-    setline(1, ['Aiw: ' .. project, ''])
-    first = 2
+    setline(1, ['Aiw: ' .. project, ''] + lines)
+    first = line('$')
     cursor(first, 1)
 enddef
 
@@ -137,7 +172,7 @@ def Send(count: number, start: number, last: number)
     Write("\n[running]\n")
     try
         worker = job_start(['aiw', '-vim', '-session', session], {
-            cwd: project, mode: 'json', noblock: 1,
+            cwd: project, env: settings, mode: 'json', noblock: 1,
             callback: Stream, close_cb: Closed, err_mode: 'nl', err_cb: Diagnostic,
         })
         if job_status(worker) == 'fail'
@@ -159,6 +194,30 @@ def Cancel()
     endif
 enddef
 
+def Sessions()
+    var items = Read('-sessions')
+    if empty(items)
+        echo 'No Aiw sessions in this project'
+        return
+    endif
+    var choices = ['Aiw session']
+    for item in items
+        var label = len(choices) .. '. ' .. item.id .. '  ' .. item.prompt
+        add(choices, strcharpart(label, 0, &columns))
+    endfor
+    var choice = inputlist(choices)
+    if choice > 0 && choice <= len(items)
+        Show(items[choice - 1].id)
+    endif
+enddef
+
+def Select(key: string, value: string)
+    settings[key] = value == '' ? input(key .. ': ', get(settings, key, getenv(key) ?? '')) : value
+enddef
+
+command AiwSessions Sessions()
+command -nargs=? AiwModel Select('AIW_MODEL', <q-args>)
+command -nargs=? AiwReasoning Select('AIW_REASONING_EFFORT', <q-args>)
 command -nargs=? Aiw Show(<q-args>)
 command -range AiwSend Send(<range>, <line1>, <line2>)
 command AiwCancel Cancel()

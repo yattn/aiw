@@ -13,6 +13,10 @@ def Wait(pattern: string)
     endif
 enddef
 
+var root = getcwd()
+assert_equal([], json_decode(system('aiw -sessions')))
+assert_equal([], json_decode(system('aiw -history sample')))
+assert_false(isdirectory($XDG_STATE_HOME .. '/aiw'))
 Aiw sample
 setline('$', ['first', 'second'])
 AiwSend
@@ -38,7 +42,20 @@ catch /Save modified files/
 endtry
 assert_equal('selected', getline(2))
 setlocal nomodified
-Aiw sample
+var api_key = $AIW_API_KEY
+$AIW_API_KEY = ''
+assert_equal([{id: 'sample', prompt: 'first'}], json_decode(system('aiw -sessions')))
+feedkeys("1\<CR>", 't')
+AiwSessions
+$AIW_API_KEY = api_key
+for text in ['first', 'second', '$ echo vim-tool', 'vim-tool', 'complete', 'cancel']
+    assert_true(index(getline(1, '$'), text) >= 0, text)
+endfor
+assert_equal('', getline('$'))
+feedkeys("\<C-U>other-model\<CR>", 't')
+AiwModel
+AiwReasoning high
+assert_equal('test', $AIW_MODEL)
 wincmd p
 :2AiwSend
 Aiw
@@ -55,8 +72,14 @@ endtry
 assert_equal('unsent', getline('$'))
 setline('$', '')
 
+AiwModel test
+feedkeys("\<C-U>\<CR>", 't')
+AiwReasoning
 mkdir('other')
 lcd other
+assert_equal([], json_decode(system('aiw -sessions')))
+system('aiw -history sample')
+assert_notequal(0, v:shell_error)
 try
     :1AiwSend
     assert_report('reused another project')
@@ -69,7 +92,9 @@ AiwSend
 Wait('^partial$')
 bdelete!
 sleep 100m
+execute 'lcd ' .. fnameescape(root .. '/other')
 Aiw fresh
+assert_true(index(getline(1, '$'), 'cancel') >= 0)
 assert_equal('', getline('$'))
 
 var fake = tempname()

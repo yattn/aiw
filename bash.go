@@ -54,20 +54,20 @@ func commands(reply message) ([]string, error) {
 	return result, nil
 }
 
-func (s *session) bash(parent context.Context, command string) (string, error) {
+func (s *session) bash(parent context.Context, command string, memory []message) (string, []message, error) {
 	history := filepath.Join(s.dir.Name(), "session.json")
 	f, err := os.CreateTemp(s.dir.Name(), "context-*.json")
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	view := f.Name()
 	defer os.Remove(view)
-	err = json.NewEncoder(f).Encode(s.View)
+	err = json.NewEncoder(f).Encode(memory)
 	if e := f.Close(); err == nil {
 		err = e
 	}
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
 	cmd := exec.CommandContext(parent, "bash", "--noprofile", "--norc", "-c", command)
@@ -92,38 +92,68 @@ func (s *session) bash(parent context.Context, command string) (string, error) {
 	cmd.Stderr = &out
 	err = cmd.Run()
 	if parent.Err() != nil {
-		return "", parent.Err()
+		return "", nil, parent.Err()
 	}
 	var exit *exec.ExitError
 	if err != nil && !errors.As(err, &exit) {
-		return "", err
+		return "", nil, err
 	}
 	body := out.buf.String()
 	if out.truncated {
 		body += "\n[truncated]"
 	}
 	result := fmt.Sprintf("exit %d\n%s", cmd.ProcessState.ExitCode(), body)
-	if !s.readView(view) {
-		result += "\n[invalid context edit; previous selection kept]"
+	edited, err := readContext(view)
+	if err != nil {
+		result += "\n[invalid context edit; previous context kept]"
+		edited = memory
 	}
-	return result, nil
+	return result, edited, nil
 }
 
-func (s *session) readView(path string) bool {
+func readContext(path string) ([]message, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return false
+		return nil, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		return false
+		return nil, errors.New("expected a regular context file")
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxContext+1))
-	next := selection{From: -1}
-	if err != nil || len(raw) > maxContext || decode(raw, &next) != nil || !next.valid(len(s.Turns)) {
-		return false
+	raw, err := io.ReadAll(f)
+	var messages []message
+	if err != nil || decode(raw, &messages) != nil || messages == nil || !validMessages(messages) {
+		return nil, errors.New("invalid context in " + path)
 	}
-	s.View = next
+	return messages, nil
+}
+
+// Tool calls and their results must travel together in Chat Completions.
+func validMessages(messages []message) bool {
+	for i := 0; i < len(messages); i++ {
+		m := messages[i]
+		if m.ID != "" {
+			return false
+		}
+		switch m.Role {
+		case "system", "developer", "user":
+			if len(m.Calls) != 0 {
+				return false
+			}
+		case "assistant":
+			if _, err := commands(m); err != nil {
+				return false
+			}
+			for _, c := range m.Calls {
+				i++
+				if i >= len(messages) || messages[i].Role != "tool" || messages[i].ID != c.ID || len(messages[i].Calls) != 0 {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
 	return true
 }
