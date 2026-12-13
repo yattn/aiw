@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"strings"
-	"time"
 )
 
 type message struct {
@@ -76,7 +75,6 @@ func config() (model, error) {
 }
 
 var client = http.Client{
-	Timeout:       5 * time.Minute,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
@@ -172,7 +170,7 @@ func stream(r io.Reader, emit func(string)) (message, usage, error) {
 			emit(c.Delta.Content)
 		}
 		for _, d := range c.Delta.Calls {
-			if d.Index == nil || *d.Index < 0 || *d.Index > len(reply.Calls) || *d.Index >= 32 {
+			if d.Index == nil || *d.Index < 0 || *d.Index > len(reply.Calls) {
 				return message{}, meter, errors.New("invalid tool index")
 			}
 			if *d.Index == len(reply.Calls) {

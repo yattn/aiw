@@ -56,15 +56,21 @@ func commands(reply message) ([]string, error) {
 
 func (s *session) bash(parent context.Context, command string) (string, error) {
 	history := filepath.Join(s.dir.Name(), "session.json")
-	view := filepath.Join(s.dir.Name(), "context.json")
-	if err := writeJSON(view, s.View); err != nil {
+	f, err := os.CreateTemp(s.dir.Name(), "context-*.json")
+	if err != nil {
 		return "", err
 	}
+	view := f.Name()
 	defer os.Remove(view)
+	err = json.NewEncoder(f).Encode(s.View)
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		return "", err
+	}
 
-	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-c", command)
+	cmd := exec.CommandContext(parent, "bash", "--noprofile", "--norc", "-c", command)
 	cmd.Dir = s.Work
 	for _, env := range cmd.Environ() {
 		if !strings.HasPrefix(env, "AIW_API_KEY=") {
@@ -84,9 +90,9 @@ func (s *session) bash(parent context.Context, command string) (string, error) {
 	var out capture
 	cmd.Stdout = &out
 	cmd.Stderr = &out
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		return "", ctx.Err()
+	err = cmd.Run()
+	if parent.Err() != nil {
+		return "", parent.Err()
 	}
 	var exit *exec.ExitError
 	if err != nil && !errors.As(err, &exit) {
@@ -97,19 +103,27 @@ func (s *session) bash(parent context.Context, command string) (string, error) {
 		body += "\n[truncated]"
 	}
 	result := fmt.Sprintf("exit %d\n%s", cmd.ProcessState.ExitCode(), body)
-	f, err := os.Open(view)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	// A byte of notes can take six bytes as a JSON escape. Include the fields and index.
-	const maxView = 6*maxNotes + 64
-	raw, err := io.ReadAll(io.LimitReader(f, maxView+1))
-	next := selection{From: -1}
-	if err != nil || len(raw) > maxView || decode(raw, &next) != nil || !next.valid(len(s.Turns)) {
+	if !s.readView(view) {
 		result += "\n[invalid context edit; previous selection kept]"
-	} else {
-		s.View = next
 	}
 	return result, nil
+}
+
+func (s *session) readView(path string) bool {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxContext+1))
+	next := selection{From: -1}
+	if err != nil || len(raw) > maxContext || decode(raw, &next) != nil || !next.valid(len(s.Turns)) {
+		return false
+	}
+	s.View = next
+	return true
 }

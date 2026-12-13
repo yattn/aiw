@@ -52,15 +52,11 @@ func fixture(t *testing.T, respond func(http.ResponseWriter, *http.Request, []me
 		respond(w, r, q.Messages)
 	}))
 	t.Cleanup(srv.Close)
-	root := t.TempDir()
 	t.Setenv("AIW_MODEL", "test")
 	t.Setenv("AIW_ENDPOINT", srv.URL)
 	t.Setenv("AIW_API_KEY", "private-fixture")
-	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
-	if err := os.Mkdir(filepath.Join(root, "work"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Chdir(filepath.Join(root, "work"))
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Chdir(t.TempDir())
 }
 
 func bashReply(w io.Writer, command string) {
@@ -137,12 +133,23 @@ func TestLoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.save(); err != nil {
-		t.Fatal(err)
-	}
 	output, err := s.bash(t.Context(), checkLog)
 	if err != nil || output != "exit 0\n" || s.View.Notes != notes {
 		t.Fatalf("bad history or context: %v %s", err, output)
+	}
+	for _, command := range []string{
+		`rm -- "$AIW_CONTEXT"`,
+		`rm -- "$AIW_CONTEXT"; mkdir -- "$AIW_CONTEXT"`,
+		`rm -- "$AIW_CONTEXT"; mkfifo -- "$AIW_CONTEXT"`,
+		`rm -- "$AIW_CONTEXT"; ln -s -- "$AIW_HISTORY" "$AIW_CONTEXT"`,
+		fmt.Sprintf(`head -c %d /dev/zero > "$AIW_CONTEXT"`, maxContext+1),
+	} {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		output, err := s.bash(ctx, command)
+		cancel()
+		if err != nil || !strings.Contains(output, "[invalid context edit; previous selection kept]") || s.View.Notes != notes {
+			t.Fatalf("invalid context %q: %v %q", command, err, output)
+		}
 	}
 	output, err = s.bash(t.Context(), `printf out; printf err >&2; exit 7`)
 	if err != nil || output != "exit 7\nouterr" {
@@ -170,6 +177,23 @@ func TestLoop(t *testing.T) {
 	t.Chdir(t.TempDir())
 	if _, err := openSession("trial"); err == nil {
 		t.Fatal("accepted session in another project")
+	}
+}
+
+func TestLongLoop(t *testing.T) {
+	fixture(t, func(w http.ResponseWriter, r *http.Request, msg []message) {
+		if len(msg) < 2+2*33 {
+			bashReply(w, "echo loop")
+		} else {
+			fmt.Fprint(w, done)
+		}
+	})
+	var output strings.Builder
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	err := execute(ctx, "long", "loop", func(string) {}, func(s string) { output.WriteString(s) })
+	if err != nil || strings.Count(output.String(), "$ echo loop\n") != 33 {
+		t.Fatalf("long loop: %v", err)
 	}
 }
 

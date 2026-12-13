@@ -40,6 +40,12 @@ def Stream(ch: channel, data: dict<any>)
     endif
 enddef
 
+def Diagnostic(ch: channel, message: string)
+    if busy && ch == job_getchannel(worker)
+        Write(message .. "\n")
+    endif
+enddef
+
 def Done(ch: channel, data: dict<any>)
     Finish(has_key(data, 'error') ? 'error: ' .. data.error : data.status)
 enddef
@@ -72,10 +78,18 @@ def Show(name: string)
         echoerr 'Aiw is running'
         return
     endif
+    if bufloaded(chat) && trim(join(getbufline(chat, first, '$'), "\n")) != ''
+        echoerr 'Unsent prompt in Aiw'
+        return
+    endif
+    var previous = chat
     project = getcwd()
     session = name
     new
     chat = bufnr()
+    if previous > 0 && bufexists(previous)
+        execute 'bwipeout ' .. previous
+    endif
     setlocal buftype=nofile bufhidden=hide noswapfile nomodeline
     autocmd BufUnload <buffer> Wipe(str2nr(expand('<abuf>')))
     setline(1, ['Aiw: ' .. project, ''])
@@ -123,8 +137,8 @@ def Send(count: number, start: number, last: number)
     Write("\n[running]\n")
     try
         worker = job_start(['aiw', '-vim', '-session', session], {
-            cwd: project, mode: 'json', noblock: 1, err_io: 'null',
-            callback: Stream, close_cb: Closed,
+            cwd: project, mode: 'json', noblock: 1,
+            callback: Stream, close_cb: Closed, err_mode: 'nl', err_cb: Diagnostic,
         })
         if job_status(worker) == 'fail'
             Finish('cannot start aiw')

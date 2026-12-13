@@ -24,9 +24,12 @@ type selection struct {
 	Notes string `json:"notes"`
 }
 
-const maxNotes = 32 << 10
+const maxContext = 256 << 10
 
-func (v selection) valid(n int) bool { return v.From >= 0 && v.From < n && len(v.Notes) <= maxNotes }
+func (v selection) valid(n int) bool {
+	raw, _ := json.Marshal(v)
+	return v.From >= 0 && v.From < n && len(raw)+1 <= maxContext
+}
 
 type session struct {
 	dir   *os.File
@@ -112,10 +115,12 @@ func (s *session) valid() bool {
 			if len(m.Calls) == 0 && (m.Content == "" || i != len(t.Replies)-1) {
 				return false
 			}
-			if _, err := commands(m); err != nil {
-				return false
-			}
+			seen := map[string]bool{}
 			for _, c := range m.Calls {
+				if c.ID == "" || seen[c.ID] || c.Type != "function" || c.Function.Name != "bash" {
+					return false
+				}
+				seen[c.ID] = true
 				i++
 				if i >= len(t.Replies) {
 					return false
@@ -168,7 +173,7 @@ func (s *session) run(ctx context.Context, m model, prompt string, emit func(str
 		return err
 	}
 	var u usage
-	for range 32 {
+	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -222,5 +227,4 @@ func (s *session) run(ctx context.Context, m model, prompt string, emit func(str
 			emit(output + "\n")
 		}
 	}
-	return errors.New("32 model requests reached; resume to continue")
 }
