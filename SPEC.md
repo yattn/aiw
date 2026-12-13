@@ -1,7 +1,24 @@
 # Specification
 
 Aiw is a single Go executable using the standard library and Vim's native UI.
-Build with `go build -o aiw .` and put `aiw` on PATH.
+
+## Install
+
+For Linux amd64, sign in to GitHub and download `aiw-linux-amd64.tar.gz`
+from the latest successful [main build](https://github.com/yattn/Aiw/actions/workflows/ci.yml?query=branch%3Amain+status%3Asuccess).
+The binary needs Bash. The plugin needs Vim/GVim 9 with jobs and channels.
+
+With `~/.local/bin` on PATH and an XDG Vim setup, run these commands in the
+download directory.
+
+```sh
+tar -xzf aiw-linux-amd64.tar.gz
+install -Dm755 aiw "$HOME/.local/bin/aiw"
+install -Dm644 plugin/aiw.vim "${XDG_CONFIG_HOME:-$HOME/.config}/vim/plugin/aiw.vim"
+```
+
+If you use `~/.vim`, put the plugin in `~/.vim/plugin/` instead. Restart Vim.
+Go is only needed to build from source with `go build -o aiw .`.
 
 ## Use
 
@@ -12,8 +29,7 @@ Loopback HTTP works without a key. A nonempty `AIW_REASONING_EFFORT` is sent
 as `reasoning_effort` unchanged.
 
 Run `aiw [-session ID] 'prompt'` or pipe a prompt. Ctrl-C cancels.
-For Vim/GVim 9 with Vim9 script, jobs and channels, put this repository on
-`runtimepath`. Each prompt uses a short-lived job with a JSON channel.
+In Vim, each prompt uses a short-lived job with a JSON channel.
 
 - `:Aiw [ID]` opens the chat. `:AiwSessions` selects a session in this project.
   Both show saved messages. Clear or send unsent text before switching.

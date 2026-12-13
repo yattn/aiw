@@ -2,7 +2,7 @@
 
 A minimal AI agent harness in Go with Vim as its frontend.
 
-[Specification](SPEC.md)
+[Install](SPEC.md#install) · [Specification](SPEC.md)
 
 ## Inspiration
 

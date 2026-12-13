@@ -19,5 +19,11 @@ jobs:
       - run: |
           go vet ./...
           go test -race ./...
-          CGO_ENABLED=0 GOARCH=amd64 go build -o "$RUNNER_TEMP/aiw-amd64" .
+          CGO_ENABLED=0 GOARCH=amd64 go build -o "$RUNNER_TEMP/aiw" .
           CGO_ENABLED=0 GOARCH=arm64 go build -o "$RUNNER_TEMP/aiw-arm64" .
+          tar -czf aiw-linux-amd64.tar.gz plugin/aiw.vim -C "$RUNNER_TEMP" aiw
+      - uses: actions/upload-artifact@v7
+        with:
+          path: aiw-linux-amd64.tar.gz
+          archive: false
+          if-no-files-found: error
